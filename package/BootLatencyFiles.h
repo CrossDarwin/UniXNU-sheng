@@ -15,7 +15,8 @@ static inline int bl_latency_contains(const char *text,size_t size,const char *t
 static const char bl_crash_proc_buf[][28] BL_DC_STR = {
  "STExtractionService","dasd","WidgetRenderer","FitnessWidget","CalendarWidget",
  "WindowServer","Finder","loginwindow","System Settings","WallpaperAgent","WallpaperVideoExtension",
- "WallpaperDynamicExtension","VTDecoderXPCService","iconservicesagent","iconservicesd","icon-probe","Aerials"
+ "WallpaperDynamicExtension","VTDecoderXPCService","iconservicesagent","iconservicesd","icon-probe","Aerials",
+ "GpuDebugRunner","ShengApiBoundary","Safari","com.apple.WebKit.GPU","Chromium"
 };
 enum {BlCrashProcessCount=sizeof bl_crash_proc_buf/sizeof bl_crash_proc_buf[0]};
 static inline int bl_crash_process(const char *path) {
@@ -99,7 +100,9 @@ static inline unsigned bl_macos_file_limit(const char *path) {
  static const char sess_n[][32] BL_DC_STR = {
   "daemon.log","agent.log","graphics-events.log","graphics-events-previous.log",
   "graphics-state.log","video-probe.log","previous-video-probe.log","icon-probe.log",
-  "previous-icon-probe.log","icons.png","previous-icons.png","desktop-180.png","desktop-270.png"
+  "previous-icon-probe.log","icons.png","previous-icons.png","desktop-180.png","desktop-270.png",
+  "gpu-debug-report.json","api-boundary-report.json","ycbcr-probe.json","testufo-report.json",
+  "browser-gpu-matrix.json","webkit-gpu-recovery.json"
  };
  if(!strncmp(path,cache,sizeof cache-1)) {
   const char *name=path+sizeof cache-1;
@@ -117,6 +120,9 @@ static inline unsigned bl_macos_file_limit(const char *path) {
   if(!strcmp(name,sess_n[7]) || !strcmp(name,sess_n[8]))return 256*1024;
   if(!strcmp(name,sess_n[9]) || !strcmp(name,sess_n[10]))return 2*1024*1024;
   if(!strcmp(name,sess_n[11]) || !strcmp(name,sess_n[12]))return 2*1024*1024;
+  if(!strcmp(name,sess_n[13]))return 512*1024;
+  if(!strcmp(name,sess_n[14]))return 256*1024;
+  if(!strcmp(name,sess_n[15]) || !strcmp(name,sess_n[16]) || !strcmp(name,sess_n[17]) || !strcmp(name,sess_n[18]))return 128*1024;
  }
  return 0;
 }
