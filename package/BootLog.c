@@ -3012,15 +3012,17 @@ static void writer(void *arg, wait_result_t result) {
   // phase1-obs=1 exports just the bounded userspace observation ring.
   unsigned phase1=0;
   PE_parse_boot_argn("phase1-obs",&phase1,sizeof phase1);
-  uint32_t diag = 0, diag_at = 0, gpu_trace = 0;
+  uint32_t diag = 0, diag_at = 0, gpu_trace = 0, gpu_ns = 0;
   PE_parse_boot_argn("gpu-trace", &gpu_trace, sizeof gpu_trace);
   PE_parse_boot_argn("diag", &diag, sizeof diag);
+  PE_parse_boot_argn("gpu-ns", &gpu_ns, sizeof gpu_ns);
   if (gpu_trace == 1) diag = 1;
-  if (diag == 1 && &boot_diag_scan && &boot_diag_stream && !PE_parse_boot_argn("diag-export", &diag_at, sizeof diag_at))
+  if ((diag == 1 || gpu_ns == 1) && &boot_diag_scan && &boot_diag_stream && !PE_parse_boot_argn("diag-export", &diag_at, sizeof diag_at))
     diag_at = autoreset > 25 ? autoreset - 25 : gpu_trace == 1 ? 180 : 0;
-  if (phase1 == 1 && diag != 1 && &boot_diag_scan && &boot_diag_stream &&
+  if (phase1 == 1 && diag != 1 && gpu_ns != 1 && &boot_diag_scan && &boot_diag_stream &&
       !PE_parse_boot_argn("diag-export", &diag_at, sizeof diag_at))
     diag_at = autoreset > 25 ? autoreset - 25 : 180;
+  if (diag != 1 && gpu_ns != 1 && phase1 != 1) diag_at = 0;
   log_diag_on = diag == 1; log_diag_export_at = diag_at;
   unsigned phase1_retries = 0;
   uint32_t errors = 0;
