@@ -23,7 +23,8 @@ flags = ['-target', TRIPLE, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-bu
          '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
          '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
          '-I', str(module / 'shim/include'), '-I', str(module / 'include'), '-I', str(module / 'out/pinned'), '-I', str(module / 'src')]
-flags += ['-I', str(module / 'out')]
+# Absolute __FILE__ strings consume space in the fixed kernelcache text mapping.
+flags += [f'-fmacro-prefix-map={module}=Ath12kWifi', '-I', str(module / 'out')]
 trees = {'ath12k': ['-I', str(module / 'out/ath12k-src'), '-I', str(module / 'out/ath12k-src/wifi7')],
          'mhi': ['-I', str(module / 'out/mhi-src')], 'qmi': ['-I', str(module / 'out/os-src')]}
 trees.update({name: ['-I', str(module / 'out' / name)] for name in ('mac80211', 'cfg80211')})
