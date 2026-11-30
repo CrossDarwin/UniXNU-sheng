@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,8 +64,23 @@ def run(item, timeout):
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
-                proc.kill()
-            proc.communicate()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
         state, tail = 'TIMEOUT', ''
     except OSError as exc:
         state, tail = 'FAIL', str(exc)
@@ -77,7 +93,18 @@ def main():
     parser.add_argument('--only', default='', help='comma separated groups: ' + ','.join(SUBSET))
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--timeout', type=int, default=180, help='seconds per check')
+    parser.add_argument('--config', default=str(ROOT / 'configs/m2v-bot-debug-fast.toml'),
+                        help='fast bot-debug profile config (validated if present)')
+    parser.add_argument('--show-hw', action='store_true', help='print streamlined hardware profile settings and exit')
     args = parser.parse_args()
+    cfg = {}
+    cfg_path = Path(args.config)
+    if cfg_path.is_file():
+        cfg = tomllib.loads(cfg_path.read_text())
+    if args.show_hw:
+        hw = cfg.get('hardware', {})
+        print(f"profile={hw.get('profile', 'pure-obs')} no_stock_audio={hw.get('no_stock_audio', True)} autoreset={hw.get('autoreset', 360)}")
+        return 0
     only = {item for item in args.only.split(',') if item}
     unknown = only - set(SUBSET)
     if unknown:

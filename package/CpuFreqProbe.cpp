@@ -623,13 +623,9 @@ void governorThread(void *, wait_result_t) {
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     // AdrenoMetal/m2v submits batches via method 19 while legacy callers use method 5; cpufreq-frame-m19=0 restores method-5-only.
-    auto gpuSubmits = [&]() -> uint32_t {
-        if (!&native_adreno_method_stats) return 0;
-        uint32_t total = native_adreno_method_stats[5][0];
-        if (gFrameMethod19) total += native_adreno_method_stats[19][0];
-        return total;
-    };
-    uint32_t submits = gpuSubmits(), recent = 0;
+    uint32_t submits5 = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
+    uint32_t submits19 = (&native_adreno_method_stats && gFrameMethod19) ? native_adreno_method_stats[19][0] : 0;
+    uint32_t recent = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
@@ -647,9 +643,12 @@ void governorThread(void *, wait_result_t) {
             boostEnd = t + boostAbs;
         }
         if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = gpuSubmits();
-            recent = ((recent << 1) | (now != submits)) & 15;
-            submits = now;
+            const uint32_t now5 = native_adreno_method_stats[5][0];
+            const uint32_t now19 = gFrameMethod19 ? native_adreno_method_stats[19][0] : submits19;
+            const bool moved = (now5 != submits5) || (gFrameMethod19 && now19 != submits19);
+            recent = ((recent << 1) | (moved ? 1u : 0u)) & 15;
+            submits5 = now5;
+            submits19 = now19;
             if (__builtin_popcount(recent) >= 2) {
                 if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
                 frameEnd = t + frameAbs;
