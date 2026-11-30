@@ -17,6 +17,9 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -106,6 +109,24 @@ class ShengBattery : public IOPMPowerSource {
     // charger rows before it show what the port was doing without the reset.
     uint32_t ucsiDelayMs = 0;
     bool ucsiPending = false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    IONotifier *sleepNotifier = nullptr;
+    volatile uint32_t wakePending = 0;
+
+    static IOReturn sleepWake(void *target, void *, natural_t message, IOService *, void *, vm_size_t) {
+        ShengBattery *self = static_cast<ShengBattery *>(target);
+        if (!self || !self->inbox) return kIOReturnSuccess;
+        if (message == kIOMessageSystemHasPoweredOn) {
+            __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);
+            self->inbox->interruptOccurred(nullptr, nullptr, 0);
+        }
+        return kIOReturnSuccess;
+    }
+    void ensureSleepInterest() {
+        if (!sleepNotifier && IOService::getPMRootDomain())
+            sleepNotifier = registerSleepWakeInterest(&ShengBattery::sleepWake, this, nullptr);
+    }
+#endif
 
     bool observeCable() {
         uint32_t generation = 0, status = 0;
@@ -356,6 +377,9 @@ class ShengBattery : public IOPMPowerSource {
             const bool before = self->wasUp;
             self->wasUp = up;
             if (up && !before) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                self->ensureSleepInterest();
+#endif
                 const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
                 if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
                 native_battery_stats[0] = self->published ? 4 : 3;
@@ -376,6 +400,18 @@ class ShengBattery : public IOPMPowerSource {
                 pen_power_invalidate(&self->penPower); if (self->penEnabled) self->publishPen();
             }
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
+            if (self->wasUp) {
+                if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
+                    self->auth.due_ms = chargeNowMs();
+                sheng_battmgr_refresh(&self->bm, 1);
+                self->observeCable();
+                self->pump();
+                self->refresh->setTimeoutMS(kRefreshMs);
+            }
+        }
+#endif
         const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
         if (self->wasUp && attached >= 0) {
             sheng_battmgr_keyboard(&self->bm, attached);
@@ -485,6 +521,9 @@ public:
         channel = sheng_adsp_channel ? sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &client, this) : nullptr;
         if (!channel) return false;
         native_battery_stats[0] = 2;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        ensureSleepInterest();
+#endif
         __atomic_store_n(&gKeyboardInbox, inbox, __ATOMIC_RELEASE);
         inbox->interruptOccurred(nullptr, nullptr, 0);  // replay a cover state received before this service started
         return true;
