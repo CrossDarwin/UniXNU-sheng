@@ -27,7 +27,8 @@ static constexpr uint64_t kTimebaseNumer = 3, kTimebaseDenom = 2;
 static uint64_t rawForNs(uint64_t ns) { return ns * kTimebaseDenom / kTimebaseNumer; }
 static uint64_t nsForRaw(uint64_t raw) { return raw * kTimebaseNumer / kTimebaseDenom; }
 static std::array<std::atomic<uint64_t>, 8> gIdle{};
-static std::array<uint32_t, 9> gBootArgs{};
+static std::array<uint32_t, 12> gBootArgs{};
+static std::array<bool, 12> gBootArgSet{};
 static std::mutex gSleepMutex;
 static std::condition_variable gSleepCv;
 static std::vector<std::array<uint32_t, 8>> gBusySchedule;
@@ -130,12 +131,13 @@ IOMemoryMap *IODeviceMemory::map(unsigned options) {
 extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     static const char *const names[] = {
         "cpufreq", "cpufreq-cap", "cpufreq-min", "cpufreq-boost-ms", "cpufreq-frame-ms", "cpufreq-frame-pct",
-        "cpufreq-boost", "cpufreq-boost-max-c", "cpufreq-boost-resume-c"
+        "cpufreq-boost", "cpufreq-boost-max-c", "cpufreq-boost-resume-c",
+        "cpufreq-frame-m19", "cpufreq-hispeed-pm", "cpufreq-margin-pct"
     };
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
         if (std::strcmp(name, names[i]) == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+            if (!gBootArgSet[i] && !gBootArgs[i]) return 0;
             const auto it = gBootArgs[i];
-            if (!it) return 0;
             std::memcpy(out, &it, sizeof it);
             return 1;
         }
@@ -206,7 +208,8 @@ static void initWindows() {
 }
 static void configure(unsigned mode, unsigned cap = 0, unsigned floor = 0,
                       unsigned boost = 0, unsigned boostMaxC = 0, unsigned boostResumeC = 0) {
-    gBootArgs = {mode, cap, floor, 1000, 300, 60, boost, boostMaxC, boostResumeC};
+    gBootArgs = {mode, cap, floor, 1000, 300, 60, boost, boostMaxC, boostResumeC, 0, 0, 0};
+    gBootArgSet = {};
 }
 static std::string snapshot() {
     char text[SHENG_CPUFREQ_SNAPSHOT_TEXT];
@@ -735,6 +738,117 @@ static int boostThermalGateTest() {
     return 0;
 }
 
+static std::string stepGovernor(const std::vector<std::array<uint32_t, 8>> &schedule) {
+    gBusySchedule = schedule;
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    return snapshot();
+}
+
+static int frameM19Test(bool enableM19) {
+    initWindows();
+    configure(4);
+    if (!enableM19) { gBootArgs[9] = 0; gBootArgSet[9] = true; }
+    std::memset((void *)native_adreno_method_stats, 0, sizeof(native_adreno_method_stats));
+    native_cpufreq_frame[0] = 0; native_cpufreq_frame[1] = 0;
+    sheng_cpufreq_probe();
+    CHECK(gFrameMethod19 == enableM19);
+
+    // Run 16 idle windows first, then 2 windows with method 19 advancing via a gated step loop.
+    gSleepGated = true;
+    gSleepWaiting = false;
+    gSleepPermits = 0;
+    gSleepCalls = 0;
+    gBusySchedule.assign(22, {0, 0, 0, 0, 0, 0, 0, 0});
+    std::thread worker([] {
+        try { governorThread(nullptr, 0); }
+        catch (const StopSampler &) {}
+    });
+    auto advanceOne = [&] {
+        std::unique_lock<std::mutex> guard(gSleepMutex);
+        gSleepCv.wait(guard, [] { return gSleepWaiting; });
+        const size_t cur = gSleepCalls;
+        ++gSleepPermits;
+        gSleepCv.notify_all();
+        gSleepCv.wait(guard, [cur] { return gSleepCalls > cur && gSleepWaiting; });
+    };
+    // 16 idle windows -> domains drop to 300 MHz (below 60% of 768 = 460.8 MHz).
+    for (unsigned i = 0; i < 16; ++i) advanceOne();
+    std::string text = snapshot();
+    CHECK(field(lineFor(text, "version="), "frame_floor") == 0);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 300000);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 300000);
+
+    // Advance method 19 across 2 consecutive windows (AdrenoMetal/m2v batch submit).
+    native_adreno_method_stats[19][0] = 1;
+    advanceOne();
+    native_adreno_method_stats[19][0] = 2;
+    advanceOne();
+    text = snapshot();
+    if (enableM19) {
+        CHECK(field(lineFor(text, "version="), "frame_floor") == 1);
+        CHECK(native_cpufreq_frame[0] >= 1);
+        CHECK(field(lineFor(text, "d0 "), "vote_khz") >= 576000);
+        CHECK(field(lineFor(text, "d1 "), "vote_khz") >= 576000);
+        CHECK(field(lineFor(text, "d2 "), "vote_khz") >= 576000);
+    } else {
+        CHECK(field(lineFor(text, "version="), "frame_floor") == 0);
+        CHECK(native_cpufreq_frame[0] == 0);
+        CHECK(field(lineFor(text, "d0 "), "vote_khz") == 300000);
+        // Legacy method 5 still triggers frame floor when m19 rollback is active.
+        native_adreno_method_stats[5][0] = 1;
+        advanceOne();
+        native_adreno_method_stats[5][0] = 2;
+        advanceOne();
+        text = snapshot();
+        CHECK(field(lineFor(text, "version="), "frame_floor") == 1);
+        CHECK(native_cpufreq_frame[0] >= 1);
+        CHECK(field(lineFor(text, "d0 "), "vote_khz") >= 576000);
+    }
+    // Drain remaining permits so worker exits cleanly.
+    while (true) {
+        std::unique_lock<std::mutex> guard(gSleepMutex);
+        if (gSleepCalls >= gBusySchedule.size()) break;
+        gSleepCv.wait(guard, [] { return gSleepWaiting || gSleepCalls >= gBusySchedule.size(); });
+        if (gSleepCalls >= gBusySchedule.size()) break;
+        ++gSleepPermits;
+        gSleepCv.notify_all();
+    }
+    worker.join();
+    gSleepGated = false;
+    cleanup();
+    return 0;
+}
+
+static int burstyRampTest(bool rollback) {
+    initWindows();
+    configure(4);
+    if (rollback) {
+        gBootArgs[10] = 900; gBootArgSet[10] = true;
+        gBootArgs[11] = 125; gBootArgSet[11] = true;
+    }
+    sheng_cpufreq_probe();
+    CHECK(gHispeedPm == (rollback ? 900u : 750u));
+    CHECK(gMarginPct == (rollback ? 125u : 140u));
+
+    // Settle d2 to half-clock (384 MHz = 768/2) via 5 windows at 20% busy (quiet[2] stays 0 so half-clock floor holds at 384 MHz).
+    std::vector<std::array<uint32_t, 8>> sched(5, {0, 0, 0, 0, 0, 0, 0, 200});
+    // Window 6: 74% busy burst -> default (margin 140%) ramps 384 * 0.74 * 1.40 = 397.8 -> 576 MHz; rollback (125%) stays 384 MHz.
+    sched.push_back({0, 0, 0, 0, 0, 0, 0, 740});
+    std::string text = stepGovernor(sched);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == (rollback ? 384000u : 576000u));
+
+    // Fresh schedule: settle to 384 MHz then hit 76% busy -> default (hispeed 750) jumps straight to 768 MHz; rollback stays 384 MHz.
+    sched.assign(5, {0, 0, 0, 0, 0, 0, 0, 200});
+    sched.push_back({0, 0, 0, 0, 0, 0, 0, 760});
+    text = stepGovernor(sched);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == (rollback ? 384000u : 768000u));
+
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -749,6 +863,10 @@ int main(int argc, char **argv) {
     else if (scenario == "lut-full-preserved") result = fullLutPreservedTest();
     else if (scenario == "boost-default-off") result = boostDefaultOffTest();
     else if (scenario == "boost-thermal-gate") result = boostThermalGateTest();
+    else if (scenario == "frame-m19-default") result = frameM19Test(true);
+    else if (scenario == "frame-m19-rollback") result = frameM19Test(false);
+    else if (scenario == "bursty-ramp-default") result = burstyRampTest(false);
+    else if (scenario == "bursty-ramp-rollback") result = burstyRampTest(true);
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

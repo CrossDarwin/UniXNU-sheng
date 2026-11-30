@@ -115,7 +115,11 @@ IOLock *gLock;
 uint32_t rd32(uintptr_t base, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(base + reg);}
 void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
     *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
+#if defined(__aarch64__)
     __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 uint32_t lutKHz(uint32_t row) {return (row >> 30) ? kXoKHz * (row & 0xff) : kGpllHalfKHz;}
 
@@ -204,6 +208,9 @@ Levels gLevels[3];
 uint32_t gFloorKHz;
 uint32_t gEFloorKHz = 768000;
 unsigned gBoostMs, gFrameMs, gFramePct;
+bool gFrameMethod19 = true;
+unsigned gHispeedPm = 750;
+unsigned gMarginPct = 140;
 bool gHidBoost = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
@@ -615,7 +622,14 @@ void governorThread(void *, wait_result_t) {
     uint32_t hidCount = hidActivity();
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+    // AdrenoMetal/m2v submits batches via method 19 while legacy callers use method 5; cpufreq-frame-m19=0 restores method-5-only.
+    auto gpuSubmits = [&]() -> uint32_t {
+        if (!&native_adreno_method_stats) return 0;
+        uint32_t total = native_adreno_method_stats[5][0];
+        if (gFrameMethod19) total += native_adreno_method_stats[19][0];
+        return total;
+    };
+    uint32_t submits = gpuSubmits(), recent = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
@@ -633,7 +647,7 @@ void governorThread(void *, wait_result_t) {
             boostEnd = t + boostAbs;
         }
         if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0];
+            const uint32_t now = gpuSubmits();
             recent = ((recent << 1) | (now != submits)) & 15;
             submits = now;
             if (__builtin_popcount(recent) >= 2) {
@@ -681,8 +695,8 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = nonTurboMax;
-            if (busy[d] < 900) {
-                const uint64_t need = (uint64_t)curKHz * busy[d] * 125 / 100000;
+            if (busy[d] < gHispeedPm) {
+                const uint64_t need = (uint64_t)curKHz * busy[d] * gMarginPct / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -852,6 +866,7 @@ extern "C" void sheng_cpufreq_poll(void) {
 
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
+    unsigned frameM19 = 1, hispeedPm = 750, marginPct = 140;
     unsigned boostEn = 0, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
@@ -865,6 +880,16 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));
     gFrameMs = frameMs;
     gFramePct = framePct > 100 ? 100 : framePct;
+    PE_parse_boot_argn("cpufreq-frame-m19", &frameM19, sizeof(frameM19));
+    gFrameMethod19 = (frameM19 != 0);
+    PE_parse_boot_argn("cpufreq-hispeed-pm", &hispeedPm, sizeof(hispeedPm));
+    if (hispeedPm < 500) hispeedPm = 500;
+    if (hispeedPm > 1000) hispeedPm = 1000;
+    gHispeedPm = hispeedPm;
+    PE_parse_boot_argn("cpufreq-margin-pct", &marginPct, sizeof(marginPct));
+    if (marginPct < 100) marginPct = 100;
+    if (marginPct > 200) marginPct = 200;
+    gMarginPct = marginPct;
     gFloorKHz = minMHz * 1000;
     gEFloorKHz = eMinMHz * 1000;
     PE_parse_boot_argn("cpufreq-boost", &boostEn, sizeof(boostEn));
