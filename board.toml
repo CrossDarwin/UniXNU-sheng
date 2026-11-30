@@ -125,6 +125,10 @@ ramdisk_max_bytes = 199229440
 ["adt"."product"."string"]
 "model" = "J120AP"
 "artwork-display-gamut" = "sRGB"
+# Chip name. XNU machdep.cpu.brand_string reads /product product-soc-name, and AppleSystemInfo / libMobileGestalt (System Information,
+# About This Mac) read /product marketing-soc-name. Without them About This Mac shows the chip as unknown.
+"product-soc-name" = "Qualcomm Snapdragon 8 Gen 2"
+"marketing-soc-name" = "Qualcomm Snapdragon 8 Gen 2"
 
 
 ["adt"."product"."u32"]
