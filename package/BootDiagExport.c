@@ -1073,5 +1073,17 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   if (!rc) rc = put_head(emit, arg, "diag-skipped.txt", 0100644, 0, 0, DiagNote);
   if (!rc) {memset(diag_note + diag_note_used, 0, DiagNote - diag_note_used); rc = emit(diag_note, DiagNote, arg);}
   IOFreeAligned(chunk, DiagChunk);
+  // Release ~48-50 MiB of temporary export staging buffers once streamed (diag-keep-staging=1 keeps them wired).
+  uint32_t keep_staging = 0;
+  PE_parse_boot_argn("diag-keep-staging", &keep_staging, sizeof keep_staging);
+  if (keep_staging != 1) {
+    if (latency_data) {IOFreeAligned(latency_data, LatencyCapacity); latency_data = NULL; latency_size = 0;}
+    for (unsigned i = 0; i < 1; ++i) {
+      if (gpu_trace_data[i]) {IOFreeAligned(gpu_trace_data[i], gpu_trace_capacity[i]); gpu_trace_data[i] = NULL; gpu_trace_size[i] = 0;}
+    }
+    if (rings_text) {IOFreeAligned(rings_text, DiagRings); rings_text = NULL; rings_len = 0; rings_keep = 0;}
+    if (phase1_display_data) {IOFreeAligned(phase1_display_data, Phase1DisplayCapacity); phase1_display_data = NULL; phase1_display_size = 0;}
+    if (phase1_e1_data) {IOFreeAligned(phase1_e1_data, Phase1E1Capacity); phase1_e1_data = NULL; phase1_e1_size = 0;}
+  }
   return rc;
 }
