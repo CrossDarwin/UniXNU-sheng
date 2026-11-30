@@ -17,6 +17,7 @@ times out, 2 when a listed script is missing.
 import argparse
 import concurrent.futures
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -49,13 +50,24 @@ def run(item, timeout):
     if not path.is_file():
         return group, script, 'MISSING', 0.0, ''
     started = time.monotonic()
+    proc = None
     try:
-        done = subprocess.run([sys.executable, str(path)], cwd=ROOT, capture_output=True, text=True, timeout=timeout,
-                              env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
-        state = 'PASS' if done.returncode == 0 else 'FAIL'
-        tail = '\n'.join((done.stdout + done.stderr).strip().splitlines()[-3:])
+        proc = subprocess.Popen([sys.executable, str(path)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, errors='replace', start_new_session=True,
+                                env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+        out, err = proc.communicate(timeout=timeout)
+        state = 'PASS' if proc.returncode == 0 else 'FAIL'
+        tail = '\n'.join((out + err).strip().splitlines()[-3:])
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.communicate()
         state, tail = 'TIMEOUT', ''
+    except OSError as exc:
+        state, tail = 'FAIL', str(exc)
     return group, script, state, time.monotonic() - started, tail
 
 

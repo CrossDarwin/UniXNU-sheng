@@ -1,0 +1,21 @@
+# Streamlined regression configuration for experiments/sheng-m2v-bot-debug.
+# Keeps experiments/sheng-debug, PATCH/bot-debug, and CDC hooks intact while minimizing
+# host preflight and hardware regression turnaround time.
+
+[preflight]
+# Pure-host check subset (~8 s, 22 checks) plus C/C++ governor & watchdog unit tests.
+fast_subset = "scripts/run-fast-checks.py --jobs 6"
+extra_host_checks = [
+  "scripts/check-cpufreq-snapshot-host.py",
+  "scripts/check-boot-watchdog-policy.py",
+]
+
+[hardware]
+# Fast pure-obs profile: skips diag/gpu-trace overhead (~133.5 MiB wired) and stock-audio staging.
+profile = "pure-obs"
+no_stock_audio = true
+# Standard BotDebugRunner expects build-tag=bot-debug + autoreset=360.
+autoreset = 360
+# Optional opt-in RAM reclaim A/B test (+99 MiB unused PIL via ml_memory_probe):
+# pass outside-unused-pil=1 in kernel_args once baseline hardware boot is verified.
+extra_kernel_args = []
