@@ -15,6 +15,7 @@ CASES = [
     ('nvt-protocol', ['drivers/ShengNovatekTouch/Test/nvt-protocol.c', 'drivers/ShengNovatekTouch/NvtProtocol.c'],
      [str(FW)] if FW.is_file() else []),
     ('touch-core', ['drivers/ShengNovatekTouch/Test/touch-core.c', 'drivers/ShengNovatekTouch/NvtTouchCore.c'], []),
+    ('touch-report-pack', ['drivers/ShengHidInput/Test/touch-report-pack.c'], []),
     ('touch-board', ['kits/sheng/TouchBoardTests.c'], []),
 ]
 

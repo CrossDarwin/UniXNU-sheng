@@ -431,6 +431,8 @@ extern "C" {volatile uint32_t native_touch_hold[14];}
 // the host puts it back (the same host command as after the firmware download) once no finger has been down for three seconds.
 // [0] requests, [1] requests the firmware did not take, [2] wakes after the last request, [3] the type of the last frame announced.
 extern "C" {volatile uint32_t native_touch_doze[4];}
+// [0] total recalibrations, [1] global median shift, [2] phantom flood, [3] dead-still hotspot
+extern "C" {volatile uint32_t native_touch_recal[4];}
 // Where the touch thread's time goes: [0] wakes, [1] peeks, [2] peeks with no new frame, [3] invalid headers, [4] full reads,
 // [5] frames processed, then microseconds in [6] peeks, [7] full reads, [8] processing and publishing.
 extern "C" {volatile uint32_t native_touch_cost[9];}
@@ -442,7 +444,13 @@ static inline void touchCostAdd(unsigned slot, uint64_t from) {
 }
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
-extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {gTouchSinkContext = context; __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);}
+static volatile uint32_t gTouchSinkInFlight;
+extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
+    __atomic_store_n(&gTouchSink, (void (*)(void *))nullptr, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&gTouchSinkInFlight, __ATOMIC_ACQUIRE) != 0) IOSleep(1);
+    gTouchSinkContext = context;
+    __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);
+}
 // Set while the scripted input (swipe) holds a contact down: the panel's own empty frames, which it reports about 110 times a second
 // with no finger on it, would lift that contact after every scripted frame (int-283: 1247 one-frame strokes, no swipe ever reached the UI).
 volatile bool gScriptedDown;
@@ -478,7 +486,9 @@ void publish(unsigned count, const nvt_contact *c) {
     }
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
+    __atomic_add_fetch(&gTouchSinkInFlight, 1u, __ATOMIC_ACQ_REL);
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+    __atomic_sub_fetch(&gTouchSinkInFlight, 1u, __ATOMIC_RELEASE);
 }
 
 bool snapshot(Session &s) {
@@ -870,14 +880,20 @@ static void touchThread(void *, wait_result_t) {
         uint64_t dozeAfter = 0, lastContact = mach_absolute_time(), lastWake = lastContact;
         nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
         bool dozeAsked = false;
+        unsigned dozeFailures = 0;
         const bool irqArmed = !pollOnly && armTouchIrq(*s);
         armSpiEngineIrq(*s);
         uint32_t seen = gTouchIrqEvents;
         for (;;) {
+            bool wokeByIrq = true;
             if (irqArmed) {
-                assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
+                if (!dozeAsked && !gScriptedDown)
+                    assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, 1000, 1000000);
+                else
+                    assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
                 if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
                 else thread_block(THREAD_CONTINUE_NULL);
+                wokeByIrq = (gTouchIrqEvents != seen);
                 seen = gTouchIrqEvents;
             }
             native_touch_cost[0] = native_touch_cost[0] + 1;
@@ -942,9 +958,11 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_hold[11] = static_cast<uint32_t>(s->core->peaks_max);
                 native_touch_hold[12] = static_cast<uint32_t>(s->core->peak_overflows);
                 native_touch_hold[13] = static_cast<uint32_t>(s->core->reference_frames);
+                native_touch_recal[0] = static_cast<uint32_t>(s->core->recalibrations);
+                native_touch_recal[1] = static_cast<uint32_t>(s->core->recal_global);
                 native_touch_loop_step = 7;
                 native_touch_frames = native_touch_frames + 1;
-                if (n > 0 || gScriptedDown) {lastContact = mach_absolute_time(); dozeAsked = false;}
+                if (n > 0 || gScriptedDown) {lastContact = mach_absolute_time(); dozeAsked = false; dozeFailures = 0;}
                 if (n > 0 || (n == 0 && !gScriptedDown)) {
                     native_touch_contacts = static_cast<uint32_t>(n);
                     if (n > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
@@ -981,14 +999,21 @@ static void touchThread(void *, wait_result_t) {
                 // After every wake, whatever it announced. A wake after a silence is the controller coming out of doze: the three
                 // seconds count from there, so the frames before the finger's first one do not send it back.
                 const uint64_t now = mach_absolute_time();
-                if (now - lastWake >= dozeAfter) {lastContact = now; dozeAsked = false;}
-                lastWake = now;
+                if (wokeByIrq) {
+                    if (now - lastWake >= dozeAfter) {lastContact = now; dozeAsked = false; dozeFailures = 0;}
+                    lastWake = now;
+                }
                 if (dozeAsked) {
-                    native_touch_doze[2] = native_touch_doze[2] + 1;
-                } else if (now - lastContact >= dozeAfter && !gScriptedDown) {
-                    dozeAsked = true;
+                    if (wokeByIrq) native_touch_doze[2] = native_touch_doze[2] + 1;
+                } else if (now - lastContact >= dozeAfter && !gScriptedDown && dozeFailures < 3) {
                     native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;
-                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0) {
+                        dozeAsked = true;
+                        dozeFailures = 0;
+                    } else {
+                        native_touch_doze[1] = native_touch_doze[1] + 1;
+                        ++dozeFailures;
+                    }
                 }
             }
             if (!irqArmed) IOSleep(pollOnly ? 2 : 10);   // fallback / diagnosis only

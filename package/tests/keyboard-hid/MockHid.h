@@ -16,7 +16,7 @@ enum IOHIDReportType {kIOHIDReportTypeInput, kIOHIDReportTypeOutput, kIOHIDRepor
 constexpr int kIOReturnSuccess = 0, kIOReturnBadArgument = 1, kIOReturnNoMemory = 2, kIOReturnNoSpace = 3,
               kIOReturnUnsupported = 4, kIOReturnNotReady = 5, kIODirectionNone = 0;
 inline unsigned liveObjects = 0, allocations = 0;
-inline bool failCapacity = false, failGateAdd = false, failSuperStart = false;
+inline bool failCapacity = false, failGateAdd = false, failSuperStart = false, failHandleReport = false;
 inline std::function<void()> reportCallback;
 inline std::vector<std::vector<uint8_t>> reports;
 inline std::vector<const void *> descriptors;
@@ -76,6 +76,30 @@ public:
         std::lock_guard<std::recursive_mutex> guard(lock); return action(owner, a, b, nullptr, nullptr);
     }
 };
+class IOTimerEventSource : public OSObject {
+public:
+    using Action = void (*)(OSObject *, IOTimerEventSource *);
+    OSObject *owner;
+    Action action;
+    bool armed = false;
+    unsigned timeoutMs = 0;
+    static inline std::vector<IOTimerEventSource *> allTimers;
+    IOTimerEventSource(OSObject *o, Action a) : owner(o), action(a) {allTimers.push_back(this);}
+    ~IOTimerEventSource() override {
+        allTimers.erase(std::remove(allTimers.begin(), allTimers.end(), this), allTimers.end());
+    }
+    static IOTimerEventSource *timerEventSource(OSObject *o, Action a) {return new IOTimerEventSource(o, a);}
+    IOReturn setTimeoutMS(unsigned ms) {armed = true; timeoutMs = ms; return kIOReturnSuccess;}
+    void cancelTimeout() {armed = false; timeoutMs = 0;}
+    static unsigned fireArmed() {
+        unsigned fired = 0;
+        auto copy = allTimers;
+        for (auto *t : copy) {
+            if (t->armed) {t->armed = false; t->action(t->owner, t); ++fired;}
+        }
+        return fired;
+    }
+};
 class IOService : public OSObject {};
 class IOHIDDevice : public IOService {
 public:
@@ -95,6 +119,7 @@ public:
         dataProperties[key].assign(static_cast<const uint8_t *>(bytes), static_cast<const uint8_t *>(bytes) + length); return true;
     }
     int handleReport(IOMemoryDescriptor *report, IOHIDReportType, IOOptionBits) {
+        if (failHandleReport) return kIOReturnNotReady;
         const std::vector<uint8_t> before(report->data.begin(), report->data.begin() + report->length);
         if (reportCallback) reportCallback();
         if (before != std::vector<uint8_t>(report->data.begin(), report->data.begin() + report->length)) return kIOReturnBadArgument;

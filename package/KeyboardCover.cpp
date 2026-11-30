@@ -24,6 +24,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOCommandGate.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 
@@ -108,9 +109,16 @@ class ShengKeyboardCover : public IOHIDDevice {
     OSDeclareDefaultStructors(ShengKeyboardCover)
     IOWorkLoop *inputLoop = nullptr;
     IOCommandGate *gate = nullptr;
+    IOTimerEventSource *pointerRetryTimer = nullptr;
     volatile uint8_t enabled = 1;
     IOBufferMemoryDescriptor *inputReport = nullptr;
-    bool gateAdded = false, stopping = false, reporting = false;
+    bool gateAdded = false, retryTimerAdded = false, stopping = false, reporting = false;
+#if NATIVE_COVER_POINTER
+    volatile uint8_t committedButtons = 0;
+    volatile uint8_t desiredButtons = 0;
+    uint8_t pointerRetryRemaining = 0;
+    bool hasPendingPointerButtons = false;
+#endif
 #if NATIVE_COVER_POINTER
     struct wn8030_pointer pointer = {};
     uint32_t timingAt = 0;
@@ -145,8 +153,93 @@ class ShengKeyboardCover : public IOHIDDevice {
         self->reporting = false;
         if (result) {native_keyboard_hid_stats[2] = native_keyboard_hid_stats[2] + 1; native_keyboard_hid_stats[5] = result;}
         else native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+#if NATIVE_COVER_POINTER
+        const uint8_t *raw = static_cast<const uint8_t *>(bytes);
+        if (count == WN8030_POINTER_REPORT && raw[0] == WN8030_POINTER_ID) {
+            const uint8_t targetButtons = raw[1];
+            if (result == kIOReturnSuccess) {
+                __atomic_store_n(&self->committedButtons, targetButtons, __ATOMIC_RELEASE);
+                const uint8_t latest = __atomic_load_n(&self->desiredButtons, __ATOMIC_ACQUIRE);
+                if (latest == targetButtons) {
+                    self->hasPendingPointerButtons = false;
+                    self->pointerRetryRemaining = 0;
+                    if (self->pointerRetryTimer) self->pointerRetryTimer->cancelTimeout();
+                } else if (!self->stopping) {
+                    self->hasPendingPointerButtons = true;
+                    self->pointerRetryRemaining = 8;
+                    if (self->pointerRetryTimer) self->pointerRetryTimer->setTimeoutMS(16);
+                }
+            } else if (!self->stopping) {
+                const uint8_t latest = __atomic_load_n(&self->desiredButtons, __ATOMIC_ACQUIRE);
+                const uint8_t committed = __atomic_load_n(&self->committedButtons, __ATOMIC_ACQUIRE);
+                if (latest != committed) {
+                    self->hasPendingPointerButtons = true;
+                    self->pointerRetryRemaining = 8;
+                    if (self->pointerRetryTimer) self->pointerRetryTimer->setTimeoutMS(16);
+                } else {
+                    self->hasPendingPointerButtons = false;
+                    self->pointerRetryRemaining = 0;
+                    if (self->pointerRetryTimer) self->pointerRetryTimer->cancelTimeout();
+                }
+            }
+        }
+#endif
         return result;
     }
+#if NATIVE_COVER_POINTER
+    static IOReturn syncPendingAction(OSObject *owner, void *, void *, void *, void *) {
+        ShengKeyboardCover *self = OSDynamicCast(ShengKeyboardCover, owner);
+        if (!self) return kIOReturnBadArgument;
+        const uint8_t latest = __atomic_load_n(&self->desiredButtons, __ATOMIC_ACQUIRE);
+        const uint8_t committed = __atomic_load_n(&self->committedButtons, __ATOMIC_ACQUIRE);
+        if (latest == committed) {
+            self->hasPendingPointerButtons = false;
+            self->pointerRetryRemaining = 0;
+            if (self->pointerRetryTimer) self->pointerRetryTimer->cancelTimeout();
+        }
+        return kIOReturnSuccess;
+    }
+    static void pointerRetryTick(OSObject *owner, IOTimerEventSource *) {
+        ShengKeyboardCover *self = OSDynamicCast(ShengKeyboardCover, owner);
+        if (!self || self->stopping || self->reporting || !self->hasPendingPointerButtons) return;
+        const uint8_t latest = __atomic_load_n(&self->desiredButtons, __ATOMIC_ACQUIRE);
+        const uint8_t committed = __atomic_load_n(&self->committedButtons, __ATOMIC_ACQUIRE);
+        if (latest == committed) {
+            self->hasPendingPointerButtons = false;
+            self->pointerRetryRemaining = 0;
+            return;
+        }
+        uint8_t rep[WN8030_POINTER_REPORT] = {WN8030_POINTER_ID, latest, 0, 0, 0, 0, 0, 0};
+        if (!self->inputReport) return;
+        self->reporting = true;
+        self->inputReport->setLength(sizeof rep);
+        const IOReturn result = self->inputReport->writeBytes(0, rep, sizeof rep) == sizeof rep
+            ? self->handleReport(self->inputReport, kIOHIDReportTypeInput, 0) : kIOReturnNoSpace;
+        self->reporting = false;
+        if (result == kIOReturnSuccess) {
+            native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+            __atomic_store_n(&self->committedButtons, latest, __ATOMIC_RELEASE);
+            const uint8_t after = __atomic_load_n(&self->desiredButtons, __ATOMIC_ACQUIRE);
+            if (after == latest) {
+                self->hasPendingPointerButtons = false;
+                self->pointerRetryRemaining = 0;
+            } else if (!self->stopping && self->pointerRetryTimer) {
+                self->pointerRetryRemaining = 8;
+                self->pointerRetryTimer->setTimeoutMS(16);
+            }
+        } else {
+            native_keyboard_hid_stats[2] = native_keyboard_hid_stats[2] + 1;
+            native_keyboard_hid_stats[5] = result;
+            if (self->pointerRetryRemaining > 1 && self->pointerRetryTimer && !self->stopping) {
+                --self->pointerRetryRemaining;
+                self->pointerRetryTimer->setTimeoutMS(16);
+            } else {
+                self->pointerRetryRemaining = 0;
+                self->hasPendingPointerButtons = false;
+            }
+        }
+    }
+#endif
 
 public:
     using IOHIDDevice::getReport;
@@ -156,19 +249,36 @@ public:
 #if NATIVE_COVER_POINTER
         // Called from the probe's thread only, which owns the pointer state.
         uint8_t moved[WN8030_POINTER_REPORT];
+        bool isTouchpad = false;
         if (bytes[0] == kTouchpadId) {
             if (length != WN8030_TOUCHPAD_REPORT) return;
+            isTouchpad = true;
+            pointer.buttons = __atomic_load_n(&committedButtons, __ATOMIC_ACQUIRE);
             uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
             const uint32_t now = static_cast<uint32_t>(ns / 1000000);
             length = wn8030_pointer_report_at(&pointer, bytes, now, moved);
+            // Always publish latest desired button state even when wn8030_pointer_report_at suppresses a stationary frame,
+            // so a physical release cancels any stale pending failed-press retry.
+            const uint8_t latestButtons = length ? moved[1] : pointer.buttons;
+            __atomic_store_n(&desiredButtons, latestButtons, __ATOMIC_RELEASE);
             publishTiming(now);
-            if (!length) return;
+            if (!length) {
+                gate->runAction(&ShengKeyboardCover::syncPendingAction);
+                return;
+            }
             bytes = moved;
         }
 #endif
         uint8_t copy[kLongestReport];
         memcpy(copy, bytes, length);
-        gate->runAction(&ShengKeyboardCover::submitAction, copy, reinterpret_cast<void *>(uintptr_t(length)));
+        const IOReturn rc = gate->runAction(&ShengKeyboardCover::submitAction, copy, reinterpret_cast<void *>(uintptr_t(length)));
+#if NATIVE_COVER_POINTER
+        if (isTouchpad && rc != kIOReturnSuccess) {
+            pointer.buttons = __atomic_load_n(&committedButtons, __ATOMIC_ACQUIRE);
+        }
+#else
+        (void)rc;
+#endif
     }
     void setEnabled(bool on) {
         enabled = on ? 1 : 0;
@@ -224,6 +334,11 @@ public:
         gate = IOCommandGate::commandGate(this);
         if (!gate || inputLoop->addEventSource(gate) != kIOReturnSuccess) return false;
         gateAdded = true;
+#if NATIVE_COVER_POINTER
+        pointerRetryTimer = IOTimerEventSource::timerEventSource(this, &ShengKeyboardCover::pointerRetryTick);
+        if (!pointerRetryTimer || inputLoop->addEventSource(pointerRetryTimer) != kIOReturnSuccess) return false;
+        retryTimerAdded = true;
+#endif
         inputReport = IOBufferMemoryDescriptor::withCapacity(kLongestReport, kIODirectionNone);
         if (!inputReport) return false;
         // The generic HID event personality, as for any keyboard; not built in.
@@ -239,13 +354,24 @@ public:
     }
     void stop(IOService *provider) override {
         if (gateAdded) gate->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            static_cast<ShengKeyboardCover *>(owner)->stopping = true;
+            auto *self = static_cast<ShengKeyboardCover *>(owner);
+            self->stopping = true;
+            if (self->pointerRetryTimer) self->pointerRetryTimer->cancelTimeout();
+#if NATIVE_COVER_POINTER
+            self->hasPendingPointerButtons = false;
+            self->pointerRetryRemaining = 0;
+#endif
             return kIOReturnSuccess;
         });
         IOHIDDevice::stop(provider);
     }
     void free() override {
+        if (retryTimerAdded && pointerRetryTimer) {
+            pointerRetryTimer->cancelTimeout();
+            inputLoop->removeEventSource(pointerRetryTimer);
+        }
         if (gateAdded) inputLoop->removeEventSource(gate);
+        OSSafeReleaseNULL(pointerRetryTimer);
         OSSafeReleaseNULL(inputReport);
         OSSafeReleaseNULL(gate);
         OSSafeReleaseNULL(inputLoop);

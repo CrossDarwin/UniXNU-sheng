@@ -107,6 +107,57 @@ int main() {
     CHECK(words[4 + WN8030_GAP_BUCKETS + 6] == 1234);
     CHECK(touch(2213, 2516) == 6);
     CHECK(record()[1] == 5);         // within the second: the record is not sent again
+    // Pointer button-release delivery guarantee: a failed release does not advance committed button state,
+    // so both a subsequent stationary frame and an independent timer retry deliver button=0.
+    {
+        auto sendPad = [&](uint64_t ms, uint8_t btn, uint16_t x) {
+            hostClockNs = ms * 1000000ull;
+            uint8_t pad[WN8030_TOUCHPAD_REPORT] = {WN8030_TOUCHPAD_ID, btn, 7, 3, uint8_t(x), uint8_t(x >> 8), 0xe8, 0x03};
+            pad[WN8030_TOUCHPAD_REPORT - 1] = 1;
+            cover->submit(pad, sizeof pad);
+        };
+        // Press left button -> delivered.
+        sendPad(2300, 1, 2516);
+        CHECK(reports.back()[0] == WN8030_POINTER_ID && reports.back()[1] == 1);
+        const size_t afterPress = reports.size();
+
+        // Fail the release report -> not delivered, committed button stays 1.
+        failHandleReport = true;
+        sendPad(2313, 0, 2516);
+        CHECK(reports.size() == afterPress);
+
+        // Next stationary frame with btn=0 succeeds (proving state->buttons was not prematurely cleared).
+        failHandleReport = false;
+        sendPad(2326, 0, 2516);
+        CHECK(reports.size() == afterPress + 1 && reports.back()[0] == WN8030_POINTER_ID && reports.back()[1] == 0);
+
+        // Now test independent retry with NO further touchpad frames after a failed release (idle/lid-close/disconnect).
+        sendPad(2340, 1, 2516);
+        CHECK(reports.back()[1] == 1);
+        const size_t afterPress2 = reports.size();
+        failHandleReport = true;
+        sendPad(2353, 0, 2516);
+        CHECK(reports.size() == afterPress2);
+        // One failed retry keeps timer armed; next retry succeeds and releases button=0.
+        CHECK(IOTimerEventSource::fireArmed() == 1);
+        CHECK(reports.size() == afterPress2);
+        failHandleReport = false;
+        CHECK(IOTimerEventSource::fireArmed() == 1);
+        CHECK(reports.size() == afterPress2 + 1 && reports.back()[0] == WN8030_POINTER_ID && reports.back()[1] == 0);
+        CHECK(IOTimerEventSource::fireArmed() == 0);
+
+        // Failed press followed by physical release with zero motion must cancel the stale pending press
+        // so the timer never synthesizes a stuck press after the user already let go.
+        const size_t beforeStale = reports.size();
+        failHandleReport = true;
+        sendPad(2370, 1, 2516);   // press fails -> timer armed for desired=1
+        CHECK(reports.size() == beforeStale);
+        failHandleReport = false;
+        sendPad(2383, 0, 2516);   // physical release with zero motion -> desired=0 == committed=0 -> cancels retry
+        CHECK(reports.size() == beforeStale);
+        CHECK(IOTimerEventSource::fireArmed() == 0);
+        CHECK(reports.size() == beforeStale);
+    }
     const size_t stamped = reports.size();
 #else
     const size_t stamped = 3001;
