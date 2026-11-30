@@ -878,6 +878,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // I2C failures and the last error, engine interrupts, commands, authentication requests; then the HID device (KeyboardCover.cpp):
   // starts, reports, failed reports, outputs, feature reads, last failure; the cover's accelerometer; the touchpad's raw coordinate range.
   if (&native_keyboard_stats) {
+    at = put(out, at, cap, "[keyboard]", 11);
     char row[240];
     int n = snprintf(row, sizeof row, "K st=%d err=%x se=%x rom=%x fw=%dms irq=%d fr=%d rep=%x att=%x hall=%x en=%d i2c=%d/%x bus=%d cmd=%d auth=%x palm=%d",
                      native_keyboard_stats[0], native_keyboard_stats[1], native_keyboard_stats[2], native_keyboard_stats[3], native_keyboard_stats[4],
@@ -2811,7 +2812,7 @@ static const struct {const char *prefix; uint8_t group;} log_tags[] = {
   {"display", LogDisplay}, {"direct scanout", LogDisplay}, {"scanout", LogDisplay}, {"dpu", LogDisplay}, {"swap", LogDisplay},
   {"wifi", LogWifi}, {"qrtr", LogWifi},
   {"audio", LogAudio}, {"mic", LogAudio}, {"amps", LogAudio}, {"adsp", LogAudio},
-  {"touch", LogInput}, {"hid", LogInput},
+  {"touch", LogInput}, {"hid", LogInput}, {"keyboard", LogInput},
   {"video", LogVideo},
   {"thermal", LogPower}, {"board clock", LogPower}, {"battery", LogPower}, {"charger", LogPower}, {"clocks", LogPower}, {"cpu", LogPower},
 };

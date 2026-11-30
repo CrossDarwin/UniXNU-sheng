@@ -139,7 +139,8 @@ struct Keyboard {
     volatile uint32_t capsWanted, capsRequests;
     // Thread state.
     uint32_t hallSeen, capsSeen;
-    bool attached, inputEnabled, lid, tablet, caps, hallPending;
+    bool attached, inputEnabled, lid, tablet, caps, hallPending, touchpadSeen;
+    uint64_t lastTouchpadMs, lastTouchpadRetryMs, lastKeyboardMs;
     uint64_t hallDue, hallPoll;   // milliseconds
     KeyboardService service;
     IOService *hid;
@@ -537,7 +538,11 @@ bool applyInputState() {
 void attachCover() {
     Keyboard *kb = gKb;
     kb->attached = true;
-    kb->caps = false;                 // the controller keeps the Caps Lock LED between attaches; the system starts with it off
+    kb->caps = false;
+    kb->touchpadSeen = false;
+    kb->lastTouchpadMs = 0;
+    kb->lastTouchpadRetryMs = 0;
+    kb->lastKeyboardMs = 0;   // the controller keeps the Caps Lock LED between attaches; the system starts with it off
     kb->service.statePending = true;
     kb->hid = createHid();
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
@@ -550,6 +555,10 @@ void attachCover() {
 void detachCover() {
     Keyboard *kb = gKb;
     kb->attached = false;
+    kb->touchpadSeen = false;
+    kb->lastTouchpadMs = 0;
+    kb->lastTouchpadRetryMs = 0;
+    kb->lastKeyboardMs = 0;
     kb->service.statePending = false;
     kb->authUidValid = false;
     ++kb->authEpoch;
@@ -603,6 +612,7 @@ void readHall() {
     kb->inputEnabled = enabled;
     native_keyboard_stats[10] = enabled;
     if (!enabled) releaseInputs();
+    else kb->touchpadSeen = false;
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);
     kb->service.statePending = true;
 }
@@ -651,7 +661,10 @@ bool handleFrame() {
     case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
         if (kb->hid && kb->inputEnabled) {
             uint8_t touchpad[WN8030_TOUCHPAD_REPORT];
+            if (f.kind == Wn8030Keyboard) kb->lastKeyboardMs = nowMs();
             if (f.kind == Wn8030Touchpad) {
+                kb->touchpadSeen = true;
+                kb->lastTouchpadMs = nowMs();
                 for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
                     const uint8_t *finger = f.report + 2 + 6 * i;
                     if (!(finger[0] & 1u)) continue;
@@ -725,6 +738,7 @@ bool handleFrame() {
 bool recoverController() {
     Keyboard *kb = gKb;
     releaseInputs();
+    kb->touchpadSeen = false;
     kb->authUidValid = false;
     ++kb->authEpoch;
     if (!kb->authEpoch) kb->authEpoch = 1;
@@ -754,7 +768,24 @@ struct KeyboardIO {
     bool attached() const {return gKb->attached;}
     bool read() const {return handleFrame();}
     void consumed(uint32_t seen) const {native_keyboard_stats[5] = (int32_t)seen;}
-    bool power() const {setOutput(PinSleep, true); return control(WN8030_CMD_KEYBOARD_POWER, 1);}
+    bool power() const {
+        setOutput(PinSleep, true);
+        const bool ok = control(WN8030_CMD_KEYBOARD_POWER, 1);
+        if (ok && gKb->attached && gKb->inputEnabled) {
+            const uint64_t t = nowMs();
+            const bool kbActiveRecent = gKb->lastKeyboardMs > 0 &&
+                                        t >= gKb->lastKeyboardMs && (t - gKb->lastKeyboardMs) <= 15000ULL;
+            const bool tpQuietLong = gKb->lastTouchpadMs == 0 ||
+                                     (t >= gKb->lastTouchpadMs && (t - gKb->lastTouchpadMs) >= 30000ULL);
+            const bool retryReady = gKb->lastTouchpadRetryMs == 0 ||
+                                    (t >= gKb->lastTouchpadRetryMs && (t - gKb->lastTouchpadRetryMs) >= 30000ULL);
+            if (!gKb->touchpadSeen || (kbActiveRecent && tpQuietLong && retryReady)) {
+                gKb->lastTouchpadRetryMs = t;
+                return control(WN8030_CMD_TOUCHPAD, 1);
+            }
+        }
+        return ok;
+    }
     bool apply() const {return applyInputState();}
     void release() const {releaseInputs();}
     void wake() const {
@@ -806,6 +837,7 @@ void serve() {
             uint8_t out[1 + WN8030_COMMAND_BYTES];
             const uint32_t n = wn8030_auth_s5t1(out, kb->authToken);
             sendAuthCmd(out, n);
+            if (kb->attached) kb->service.statePending = true;
         }
         kb->service.step(io);
         const uint64_t next = kb->service.deadline(nowMs(), io.irqs());

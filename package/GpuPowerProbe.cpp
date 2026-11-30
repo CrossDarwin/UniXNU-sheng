@@ -1841,6 +1841,7 @@ volatile uint32_t native_gpu_dcvs_reasons[9];
 // 191 s), so some window in every 80 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
 volatile uint32_t native_gpu_dcvs_windows[8];
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+extern "C" {extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));}
 }
 uint64_t gpuBusyTicks() {
     ShengGmuIo &io = gColdDevice.io;
@@ -1927,6 +1928,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
+    int32_t kbEvents = &native_keyboard_hid_stats ? native_keyboard_hid_stats[1] : 0;
     bool idle = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
@@ -1989,8 +1991,16 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (active && idle) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }
+        bool inputBoost = false;
         if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
             touches = native_hid_input_events[6];
+            inputBoost = true;
+        }
+        if (boostAbs && &native_keyboard_hid_stats && native_keyboard_hid_stats[1] != kbEvents) {
+            kbEvents = native_keyboard_hid_stats[1];
+            inputBoost = true;
+        }
+        if (inputBoost) {
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
             touchEnd = t + boostAbs;
         }

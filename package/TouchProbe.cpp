@@ -878,8 +878,8 @@ static void touchThread(void *, wait_result_t) {
         PE_parse_boot_argn("touch-poll", &pollOnly, sizeof pollOnly);
         initPathTrace();
         uint64_t dozeAfter = 0, lastContact = mach_absolute_time(), lastWake = lastContact;
-        nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
-        bool dozeAsked = false;
+        nanoseconds_to_absolutetime(15000000000ull, &dozeAfter);
+        bool dozeAsked = false, wakePending = false;
         unsigned dozeFailures = 0;
         const bool irqArmed = !pollOnly && armTouchIrq(*s);
         armSpiEngineIrq(*s);
@@ -895,6 +895,10 @@ static void touchThread(void *, wait_result_t) {
                 else thread_block(THREAD_CONTINUE_NULL);
                 wokeByIrq = (gTouchIrqEvents != seen);
                 seen = gTouchIrqEvents;
+            }
+            if (wokeByIrq && wakePending) {
+                nvt_touch_on_wake(s->core);
+                wakePending = false;
             }
             native_touch_cost[0] = native_touch_cost[0] + 1;
             for (;;) {   // every frame that is ready now
@@ -960,6 +964,8 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_hold[13] = static_cast<uint32_t>(s->core->reference_frames);
                 native_touch_recal[0] = static_cast<uint32_t>(s->core->recalibrations);
                 native_touch_recal[1] = static_cast<uint32_t>(s->core->recal_global);
+                native_touch_recal[2] = static_cast<uint32_t>(s->core->recal_phantom);
+                native_touch_recal[3] = static_cast<uint32_t>(s->core->recal_hotspot);
                 native_touch_loop_step = 7;
                 native_touch_frames = native_touch_frames + 1;
                 if (n > 0 || gScriptedDown) {lastContact = mach_absolute_time(); dozeAsked = false; dozeFailures = 0;}
@@ -1009,6 +1015,7 @@ static void touchThread(void *, wait_result_t) {
                     native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;
                     if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0) {
                         dozeAsked = true;
+                        wakePending = true;
                         dozeFailures = 0;
                     } else {
                         native_touch_doze[1] = native_touch_doze[1] + 1;
